@@ -1009,6 +1009,16 @@ namespace lwsf { namespace internal
       ConnectionStatus_Connected : ConnectionStatus_Disconnected;
   }
 
+#ifdef LWSF_MASTER_ENABLE
+  bool wallet::daemonNettype(Monero::NetworkType& out) const
+  {
+    if (connected() != ConnectionStatus_Connected)
+      return false;
+    out = nettype();
+    return true;
+  }
+#endif
+
   bool wallet::setProxy(const std::string &address)
   {
     if (address.empty())
@@ -1769,7 +1779,11 @@ namespace lwsf { namespace internal
               struct get_output_pub
               {
                 crypto::public_key operator()(const cryptonote::txout_to_script&) const noexcept { return {}; }
+#ifdef LWSF_MASTER_ENABLE
+                crypto::public_key operator()(const cryptonote::txout_to_carrot_v1& src) const noexcept { return src.key; }
+#else
                 crypto::public_key operator()(const cryptonote::txout_to_scripthash&) const noexcept { return {}; }
+#endif
                 crypto::public_key operator()(const cryptonote::txout_to_key& src) const noexcept { return src.key; }
                 crypto::public_key operator()(const cryptonote::txout_to_tagged_key& src) const noexcept { return src.key; }
               };

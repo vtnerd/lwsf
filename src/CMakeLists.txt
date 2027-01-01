@@ -42,6 +42,7 @@ set(lwsf_sources
   transaction_info.cpp
   utils/ascii.cpp
   utils/encrypted_file.cpp
+  utils/onetime.cpp
   wallet.cpp
   wallet_manager.cpp
 )
@@ -56,6 +57,7 @@ set(lwsf_headers
   utils/ascii.h
   utils/encrypted_file.h
   utils/numeric.h
+  utils/onetime.h
   wallet.h
 )
 

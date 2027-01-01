@@ -76,5 +76,9 @@ namespace lwsf { namespace internal
     virtual std::time_t timestamp() const override;
     virtual std::string paymentId() const override;
     virtual const std::vector<Transfer>& transfers() const override { return transfers_; }
+
+#ifdef LWSF_MASTER_ENABLE
+    virtual bool isDoubleSpendSeen() const override { return data_->failed; }
+#endif
   };
 }} // lwsf // internal

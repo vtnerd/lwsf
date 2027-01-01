@@ -242,6 +242,7 @@ namespace lwsf { namespace internal { namespace backend
 
     //! \return # subaddresses needed for `lookahead, `txes`, and `subaddrs`.
     std::uint64_t needed_subaddresses(boost::container::flat_map<std::uint32_t, rpc::subaddrs> subaddrs) const;
+    crypto::secret_key get_spend_secret(const boost::optional<rpc::address_meta>& index) const;
 
     struct polyseed
     {

@@ -176,6 +176,36 @@ namespace
     operator lwsf::internal::rpc::get_random_outs_request() const { return {}; }
   };
 
+  struct transaction_details
+  {
+    rct::key ringct = {};
+    crypto::key_image image = {};
+    lwsf::internal::backend::keypair tx_key = {};
+    lwsf::internal::backend::keypair output_key = {};
+
+    static transaction_details make(const lwsf::internal::backend::wallet& wallet, const std::size_t index = 0, const lwsf::internal::rpc::address_meta sub = {})
+    {
+      transaction_details out{};
+      crypto::generate_keys(out.tx_key.pub, out.tx_key.sec);
+
+      crypto::secret_key scalar{};
+      crypto::key_derivation derived{};
+      LWSF_VERIFY(crypto::generate_key_derivation(out.tx_key.pub, wallet.primary.view.sec, derived));
+      LWSF_VERIFY(crypto::derive_public_key(derived, index, wallet.get_spend_public(sub), out.output_key.pub));
+      crypto::derive_secret_key(derived, index, wallet.primary.get_spend_secret(sub), out.output_key.sec);
+      crypto::generate_key_image(out.output_key.pub, out.output_key.sec, out.image);
+
+      crypto::derivation_to_scalar(derived, index, scalar);
+
+      rct::ecdhTuple commitment{};
+      rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
+      out.ringct = commitment.mask;
+
+      return out;
+    }
+  };
+
+
   struct login
   {
     struct details
@@ -694,6 +724,8 @@ LWS_CASE("backend::wallet (non-websocket)")
 
       SECTION("0.3 server")
       {
+        const auto src_out = transaction_details::make(*wallet, 5);
+ 
         frame->requests = {
           {"/login", ""},
           {"/upsert_subaddrs", ""},
@@ -742,8 +774,8 @@ LWS_CASE("backend::wallet (non-websocket)")
                  "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee4",
               "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
-              "public_key": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee6",
-              "tx_pub_key": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee3",
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
               "spend_key_images": ["deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee2"],
               "timestamp": "2026-01-01T00:00:00Z",
               "height": 0
@@ -773,24 +805,28 @@ LWS_CASE("backend::wallet (non-websocket)")
         EXPECT(wallet->per_byte_fee.size() == 1);
         EXPECT(wallet->per_byte_fee.at(0) == 5);
         EXPECT(wallet->primary.txes.size() == 1);
-        auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
-        EXPECT(tx != wallet->primary.txes.end());
-        EXPECT(tx->second != nullptr);
-        EXPECT(tx->second->spends.size() == 0);
-        EXPECT(tx->second->receives.size() == 1);
-        EXPECT(tx->second->receives.nth(0)->first == from_hex<crypto::public_key>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee6"));
-        EXPECT(tx->second->receives.nth(0)->second.tx_pub == from_hex<crypto::public_key>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee3"));
-        EXPECT(tx->second->receives.nth(0)->second.amount == 5000);
-        EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
-        EXPECT(tx->second->receives.nth(0)->second.index == 5);
-        EXPECT(tx->second->receives.nth(0)->second.global_index == 50000);
-        EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
-        EXPECT(wallet->primary.subaccounts.size() == 1);
-        EXPECT(wallet->primary.subaccounts.at(0).last == 0);
+        {
+          const auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
+          EXPECT(tx != wallet->primary.txes.end());
+          EXPECT(tx->second != nullptr);
+          EXPECT(tx->second->spends.size() == 0);
+          EXPECT(tx->second->receives.size() == 1);
+          EXPECT(tx->second->receives.nth(0)->first == src_out.output_key.pub);
+          EXPECT(tx->second->receives.nth(0)->second.tx_pub == src_out.tx_key.pub);
+          EXPECT(tx->second->receives.nth(0)->second.amount == 5000);
+          EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
+          EXPECT(tx->second->receives.nth(0)->second.index == 5);
+          EXPECT(tx->second->receives.nth(0)->second.global_index == 50000);
+          EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
+          EXPECT(wallet->primary.subaccounts.size() == 1);
+          EXPECT(wallet->primary.subaccounts.at(0).last == 0);
+        }
       }
 
       SECTION("1.0 server with good lookahead")
       {
+        const auto src_out = transaction_details::make(*wallet, 0, {1, 2});
+
         frame->requests = {
           {"/login", ""},
           {"/feed", ""},
@@ -838,8 +874,8 @@ LWS_CASE("backend::wallet (non-websocket)")
                  "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee4",
               "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
-              "public_key": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee6",
-              "tx_pub_key": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee3",
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
               "spend_key_images": ["deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee2"],
               "timestamp": "2026-01-01T00:00:00Z",
               "height": 0,
@@ -873,13 +909,13 @@ LWS_CASE("backend::wallet (non-websocket)")
         EXPECT(wallet->per_byte_fee.at(1) == 500);
         EXPECT(wallet->per_byte_fee.at(2) == 700);
         EXPECT(wallet->primary.txes.size() == 1);
-        auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
+        const auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
         EXPECT(tx != wallet->primary.txes.end());
         EXPECT(tx->second != nullptr);
         EXPECT(tx->second->spends.size() == 0);
         EXPECT(tx->second->receives.size() == 1);
-        EXPECT(tx->second->receives.nth(0)->first == from_hex<crypto::public_key>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee6"));
-        EXPECT(tx->second->receives.nth(0)->second.tx_pub == from_hex<crypto::public_key>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee3"));
+        EXPECT(tx->second->receives.nth(0)->first == src_out.output_key.pub);
+        EXPECT(tx->second->receives.nth(0)->second.tx_pub == src_out.tx_key.pub);
         EXPECT(tx->second->receives.nth(0)->second.amount == 4000);
         EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
         EXPECT(tx->second->receives.nth(0)->second.index == 0);
@@ -902,24 +938,14 @@ LWS_CASE("backend::wallet (non-websocket)")
           R"(","view_key":")" + to_hex(unwrap(unwrap(wallet->primary.view.sec))) +
           R"(","subaddrs":[{"key":1,"value":[[0,2]]}],"get_all":false})";
 
-        rct::key ringct{};
-        crypto::key_image image{};
-        lwsf::internal::backend::keypair tx_key{};
-        lwsf::internal::backend::keypair output_key{};
-        crypto::generate_keys(tx_key.pub, tx_key.sec);
+        const auto failed_id = crypto::rand<crypto::hash>();
+        const auto src_out = transaction_details::make(*wallet, 3, {1, 2});
         {
-          crypto::secret_key scalar{};
-          crypto::key_derivation derived{};
-          EXPECT(crypto::generate_key_derivation(tx_key.pub, wallet->primary.view.sec, derived));
-          EXPECT(crypto::derive_public_key(derived, 3, wallet->primary.spend.pub, output_key.pub));
-          crypto::derive_secret_key(derived, 3, wallet->primary.spend.sec, output_key.sec);
-          crypto::generate_key_image(output_key.pub, output_key.sec, image);
-
-          crypto::derivation_to_scalar(derived, 3, scalar);
-
-          rct::ecdhTuple commitment{};
-          rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-          ringct = commitment.mask;
+          // fake a spend
+          const auto tx = std::make_shared<lwsf::internal::backend::transaction>();
+          EXPECT(wallet->primary.txes.try_emplace(failed_id, tx).second);
+          tx->description = "foobar";
+          EXPECT(tx->spends.try_emplace(src_out.image).second);
         }
 
         EXPECT(wallet->primary.subaccounts.size() == 2); // from last section
@@ -948,14 +974,15 @@ LWS_CASE("backend::wallet (non-websocket)")
               "id": 1,
               "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "total_received": "4000",
-              "total_sent": "10000",
+              "total_sent": "4000",
               "unlock_time": 0,
               "spent_outputs": [{
-                "amount": "10000",
-                "key_image": ")" + to_hex(image) + R"(",
-                "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
+                "amount": "4000",
+                "key_image": ")" + to_hex(src_out.image) + R"(",
+                "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
                 "out_index": 3,
-                "mixin": 15
+                "mixin": 15,
+                "sender": {"maj_i": 1, "min_i": 2}
               }],
               "coinbase": false,
               "mempool": true,
@@ -975,9 +1002,9 @@ LWS_CASE("backend::wallet (non-websocket)")
               "rct": "recomputed",
               "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
-              "public_key": ")" + to_hex(output_key.pub) + R"(",
-              "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-              "spend_key_images": [")" + to_hex(image) + R"("],
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "spend_key_images": [")" + to_hex(src_out.image) + R"("],
               "timestamp": "2026-01-01T00:00:00Z",
               "height": 150,
               "recipient": {"maj_i": 1, "min_i": 2}
@@ -993,7 +1020,7 @@ LWS_CASE("backend::wallet (non-websocket)")
           io.run_one();
         }
 
-        const lwsf::internal::rpc::address_meta sender{0, 0};
+        const lwsf::internal::rpc::address_meta sender{1, 2};
         const lwsf::internal::rpc::address_meta recipient{1, 2};
 
         EXPECT(frame->responses.size() == 0);
@@ -1012,28 +1039,37 @@ LWS_CASE("backend::wallet (non-websocket)")
         EXPECT(wallet->per_byte_fee.at(0) == 110);
         EXPECT(wallet->per_byte_fee.at(1) == 500);
         EXPECT(wallet->per_byte_fee.at(2) == 700);
-        EXPECT(wallet->primary.txes.size() == 1);
-        auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
-        EXPECT(tx != wallet->primary.txes.end());
-        EXPECT(tx->second != nullptr);
-        EXPECT(tx->second->spends.size() == 1);
-        EXPECT(tx->second->spends.nth(0)->first == image);
-        EXPECT(tx->second->spends.nth(0)->second.amount == 10000);
-        EXPECT(tx->second->spends.nth(0)->second.sender == sender);
-        EXPECT(tx->second->spends.nth(0)->second.tx_pub == tx_key.pub);
-        EXPECT(tx->second->spends.nth(0)->second.output_pub == output_key.pub);
-        EXPECT(tx->second->receives.size() == 1);
-        EXPECT(tx->second->receives.nth(0)->first == output_key.pub);
-        EXPECT(tx->second->receives.nth(0)->second.tx_pub == tx_key.pub); 
-        EXPECT(tx->second->receives.nth(0)->second.amount == 4000);
-        EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
-        EXPECT(tx->second->receives.nth(0)->second.index == 3);
-        EXPECT(tx->second->receives.nth(0)->second.global_index == 60000);
-        EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
-        EXPECT(*tx->second->receives.nth(0)->second.rct_mask == ringct);
-        EXPECT(wallet->primary.subaccounts.size() == 2);
-        EXPECT(wallet->primary.subaccounts.at(0).last == 0);
-        EXPECT(wallet->primary.subaccounts.at(1).last == 2);
+        EXPECT(wallet->primary.txes.size() == 2);
+        {
+          const auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
+          EXPECT(tx != wallet->primary.txes.end());
+          EXPECT(tx->second != nullptr);
+          EXPECT(tx->second->spends.size() == 1);
+          EXPECT(tx->second->spends.nth(0)->first == src_out.image);
+          EXPECT(tx->second->spends.nth(0)->second.amount == 4000);
+          EXPECT(tx->second->spends.nth(0)->second.sender == sender);
+          EXPECT(tx->second->spends.nth(0)->second.tx_pub == src_out.tx_key.pub);
+          EXPECT(tx->second->spends.nth(0)->second.output_pub == src_out.output_key.pub);
+          EXPECT(tx->second->receives.size() == 1);
+          EXPECT(tx->second->receives.nth(0)->first == src_out.output_key.pub);
+          EXPECT(tx->second->receives.nth(0)->second.tx_pub == src_out.tx_key.pub); 
+          EXPECT(tx->second->receives.nth(0)->second.amount == 4000);
+          EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
+          EXPECT(tx->second->receives.nth(0)->second.index == 3);
+          EXPECT(tx->second->receives.nth(0)->second.global_index == 60000);
+          EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
+          EXPECT(*tx->second->receives.nth(0)->second.rct_mask == src_out.ringct);
+          EXPECT(wallet->primary.subaccounts.size() == 2);
+          EXPECT(wallet->primary.subaccounts.at(0).last == 0);
+          EXPECT(wallet->primary.subaccounts.at(1).last == 2);
+        }
+        EXPECT(wallet->primary.txes.count(failed_id) == 1);
+        {
+          const auto tx = wallet->primary.txes.at(failed_id);
+          EXPECT(tx != nullptr);
+          EXPECT(tx->failed);
+        }
+        wallet->primary.txes.erase(failed_id);
       }
 
       SECTION("1.0 server with lookahead fail and max subaddress availability")
@@ -1053,25 +1089,7 @@ LWS_CASE("backend::wallet (non-websocket)")
           R"(","view_key":")" + to_hex(unwrap(unwrap(wallet->primary.view.sec))) +
           R"(","from_height":150,"lookahead":{"maj_i":50,"min_i":200}})";
 
-        rct::key ringct{};
-        crypto::key_image image{};
-        lwsf::internal::backend::keypair tx_key{};
-        lwsf::internal::backend::keypair output_key{};
-        crypto::generate_keys(tx_key.pub, tx_key.sec);
-        {
-          crypto::secret_key scalar{};
-          crypto::key_derivation derived{};
-          EXPECT(crypto::generate_key_derivation(tx_key.pub, wallet->primary.view.sec, derived));
-          EXPECT(crypto::derive_public_key(derived, 3, wallet->primary.spend.pub, output_key.pub));
-          crypto::derive_secret_key(derived, 3, wallet->primary.spend.sec, output_key.sec);
-          crypto::generate_key_image(output_key.pub, output_key.sec, image);
-
-          crypto::derivation_to_scalar(derived, 3, scalar);
-
-          rct::ecdhTuple commitment{};
-          rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-          ringct = commitment.mask;
-        }
+        const auto src_out = transaction_details::make(*wallet, 3, {1, 2});
 
         EXPECT(wallet->primary.subaccounts.size() == 2); // from last section
         frame->requests = {
@@ -1104,10 +1122,11 @@ LWS_CASE("backend::wallet (non-websocket)")
               "unlock_time": 0,
               "spent_outputs": [{
                 "amount": "10000",
-                "key_image": ")" + to_hex(image) + R"(",
-                "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
+                "key_image": ")" + to_hex(src_out.image) + R"(",
+                "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
                 "out_index": 3,
-                "mixin": 15
+                "mixin": 15,
+                "sender": {"maj_i" : 1, "min_i": 2}
               }],
               "coinbase": false,
               "mempool": true,
@@ -1127,9 +1146,9 @@ LWS_CASE("backend::wallet (non-websocket)")
               "rct": "recomputed",
               "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
-              "public_key": ")" + to_hex(output_key.pub) + R"(",
-              "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-              "spend_key_images": [")" + to_hex(image) + R"("],
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "spend_key_images": [")" + to_hex(src_out.image) + R"("],
               "timestamp": "2026-01-01T00:00:00Z",
               "height": 150,
               "recipient": {"maj_i": 1, "min_i": 2}
@@ -1146,7 +1165,7 @@ LWS_CASE("backend::wallet (non-websocket)")
           io.run_one();
         }
 
-        const lwsf::internal::rpc::address_meta sender{0, 0};
+        const lwsf::internal::rpc::address_meta sender{1, 2};
         const lwsf::internal::rpc::address_meta recipient{1, 2};
 
         EXPECT(frame->responses.size() == 0);
@@ -1166,24 +1185,24 @@ LWS_CASE("backend::wallet (non-websocket)")
         EXPECT(wallet->per_byte_fee.at(1) == 500);
         EXPECT(wallet->per_byte_fee.at(2) == 700);
         EXPECT(wallet->primary.txes.size() == 1);
-        auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
+        const auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
         EXPECT(tx != wallet->primary.txes.end());
         EXPECT(tx->second != nullptr);
         EXPECT(tx->second->spends.size() == 1);
-        EXPECT(tx->second->spends.nth(0)->first == image);
+        EXPECT(tx->second->spends.nth(0)->first == src_out.image);
         EXPECT(tx->second->spends.nth(0)->second.amount == 10000);
         EXPECT(tx->second->spends.nth(0)->second.sender == sender);
-        EXPECT(tx->second->spends.nth(0)->second.tx_pub == tx_key.pub);
-        EXPECT(tx->second->spends.nth(0)->second.output_pub == output_key.pub);
+        EXPECT(tx->second->spends.nth(0)->second.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->second->spends.nth(0)->second.output_pub == src_out.output_key.pub);
         EXPECT(tx->second->receives.size() == 1);
-        EXPECT(tx->second->receives.nth(0)->first == output_key.pub);
-        EXPECT(tx->second->receives.nth(0)->second.tx_pub == tx_key.pub); 
+        EXPECT(tx->second->receives.nth(0)->first == src_out.output_key.pub);
+        EXPECT(tx->second->receives.nth(0)->second.tx_pub == src_out.tx_key.pub); 
         EXPECT(tx->second->receives.nth(0)->second.amount == 4000);
         EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
         EXPECT(tx->second->receives.nth(0)->second.index == 3);
         EXPECT(tx->second->receives.nth(0)->second.global_index == 60000);
         EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
-        EXPECT(*tx->second->receives.nth(0)->second.rct_mask == ringct);
+        EXPECT(*tx->second->receives.nth(0)->second.rct_mask == src_out.ringct);
         EXPECT(wallet->primary.subaccounts.size() == 2);
         EXPECT(wallet->primary.subaccounts.at(0).last == 0);
         EXPECT(wallet->primary.subaccounts.at(1).last == 2);
@@ -1208,25 +1227,7 @@ LWS_CASE("backend::wallet (non-websocket)")
           R"(","view_key":")" + to_hex(unwrap(unwrap(wallet->primary.view.sec))) +
           R"(","from_height":1,"lookahead":{"maj_i":50,"min_i":200}})";
 
-        rct::key ringct{};
-        crypto::key_image image{};
-        lwsf::internal::backend::keypair tx_key{};
-        lwsf::internal::backend::keypair output_key{};
-        crypto::generate_keys(tx_key.pub, tx_key.sec);
-        {
-          crypto::secret_key scalar{};
-          crypto::key_derivation derived{};
-          EXPECT(crypto::generate_key_derivation(tx_key.pub, wallet->primary.view.sec, derived));
-          EXPECT(crypto::derive_public_key(derived, 3, wallet->primary.spend.pub, output_key.pub));
-          crypto::derive_secret_key(derived, 3, wallet->primary.spend.sec, output_key.sec);
-          crypto::generate_key_image(output_key.pub, output_key.sec, image);
-
-          crypto::derivation_to_scalar(derived, 3, scalar);
-
-          rct::ecdhTuple commitment{};
-          rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-          ringct = commitment.mask;
-        }
+        const auto src_out = transaction_details::make(*wallet, 3, {1, 2});
 
         EXPECT(wallet->primary.subaccounts.size() == 2); // from last section
         frame->requests = {
@@ -1250,18 +1251,39 @@ LWS_CASE("backend::wallet (non-websocket)")
             "lookahead": {"maj_i": 50, "min_i": 200},
             "lookahead_fail": 150,
             "transactions": [{
+              "id": 0,
+              "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee0",
+              "total_received": "3999",
+              "total_sent": "0",
+              "unlock_time": 0,
+              "spent_outputs": [],
+              "coinbase": false,
+              "mempool": true,
+              "mixin": 15
+            },{
               "id": 1,
               "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "total_received": "4000",
-              "total_sent": "10000",
+              "total_sent": "4000",
               "unlock_time": 0,
               "spent_outputs": [{
-                "amount": "10000",
-                "key_image": ")" + to_hex(image) + R"(",
-                "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
+                "amount": "4000",
+                "key_image": ")" + to_hex(src_out.image) + R"(",
+                "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
                 "out_index": 3,
-                "mixin": 15
+                "mixin": 15,
+                "sender": {"maj_i": 1, "min_i": 2}
               }],
+              "coinbase": false,
+              "mempool": true,
+              "mixin": 15
+            },{
+              "id": 2,
+              "hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee2",
+              "total_received": "4001",
+              "total_sent": "0",
+              "unlock_time": 0,
+              "spent_outputs": [],
               "coinbase": false,
               "mempool": true,
               "mixin": 15
@@ -1273,16 +1295,42 @@ LWS_CASE("backend::wallet (non-websocket)")
             "fees": [110, 500, 700],
             "amount": "4000",
             "lookahead_fail": 150,
-            "outputs": [{ 
+            "outputs": [{
+              "amount": "4001",
+              "index": 3,
+              "global_index": "60001",
+              "rct": "recomputed",
+              "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee2",
+              "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "spend_key_images": [],
+              "timestamp": "2026-01-01T00:00:00Z",
+              "height": 150,
+              "recipient": {"maj_i": 1, "min_i": 2}
+            },{
               "amount": "4000",
               "index": 3,
               "global_index": "60000",
               "rct": "recomputed",
               "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1",
               "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
-              "public_key": ")" + to_hex(output_key.pub) + R"(",
-              "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-              "spend_key_images": [")" + to_hex(image) + R"("],
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "spend_key_images": [")" + to_hex(src_out.image) + R"("],
+              "timestamp": "2026-01-01T00:00:00Z",
+              "height": 150,
+              "recipient": {"maj_i": 1, "min_i": 2}
+            },{ 
+              "amount": "3999",
+              "index": 3,
+              "global_index": "59999",
+              "rct": "recomputed",
+              "tx_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee0",
+              "tx_prefix_hash": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee5",
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "spend_key_images": [],
               "timestamp": "2026-01-01T00:00:00Z",
               "height": 150,
               "recipient": {"maj_i": 1, "min_i": 2}
@@ -1297,7 +1345,7 @@ LWS_CASE("backend::wallet (non-websocket)")
           io.run_one();
         }
 
-        const lwsf::internal::rpc::address_meta sender{0, 0};
+        const lwsf::internal::rpc::address_meta sender{1, 2};
         const lwsf::internal::rpc::address_meta recipient{1, 2};
 
         EXPECT(frame->responses.size() == 0);
@@ -1317,24 +1365,24 @@ LWS_CASE("backend::wallet (non-websocket)")
         EXPECT(wallet->per_byte_fee.at(1) == 500);
         EXPECT(wallet->per_byte_fee.at(2) == 700);
         EXPECT(wallet->primary.txes.size() == 1);
-        auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
+        const auto tx = wallet->primary.txes.find(from_hex<crypto::hash>("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbee1"));
         EXPECT(tx != wallet->primary.txes.end());
         EXPECT(tx->second != nullptr);
         EXPECT(tx->second->spends.size() == 1);
-        EXPECT(tx->second->spends.nth(0)->first == image);
-        EXPECT(tx->second->spends.nth(0)->second.amount == 10000);
+        EXPECT(tx->second->spends.nth(0)->first == src_out.image);
+        EXPECT(tx->second->spends.nth(0)->second.amount == 4000);
         EXPECT(tx->second->spends.nth(0)->second.sender == sender);
-        EXPECT(tx->second->spends.nth(0)->second.tx_pub == tx_key.pub);
-        EXPECT(tx->second->spends.nth(0)->second.output_pub == output_key.pub);
+        EXPECT(tx->second->spends.nth(0)->second.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->second->spends.nth(0)->second.output_pub == src_out.output_key.pub);
         EXPECT(tx->second->receives.size() == 1);
-        EXPECT(tx->second->receives.nth(0)->first == output_key.pub);
-        EXPECT(tx->second->receives.nth(0)->second.tx_pub == tx_key.pub); 
+        EXPECT(tx->second->receives.nth(0)->first == src_out.output_key.pub);
+        EXPECT(tx->second->receives.nth(0)->second.tx_pub == src_out.tx_key.pub); 
         EXPECT(tx->second->receives.nth(0)->second.amount == 4000);
         EXPECT(tx->second->receives.nth(0)->second.recipient == recipient);
         EXPECT(tx->second->receives.nth(0)->second.index == 3);
         EXPECT(tx->second->receives.nth(0)->second.global_index == 60000);
         EXPECT(bool(tx->second->receives.nth(0)->second.rct_mask));
-        EXPECT(*tx->second->receives.nth(0)->second.rct_mask == ringct);
+        EXPECT(*tx->second->receives.nth(0)->second.rct_mask == src_out.ringct);
         EXPECT(wallet->primary.subaccounts.size() == 2);
         EXPECT(wallet->primary.subaccounts.at(0).last == 0);
         EXPECT(wallet->primary.subaccounts.at(1).last == 2);
@@ -1587,24 +1635,22 @@ LWS_CASE("backend::wallet /feed (websocket)")
 
     SECTION("feed sync (no initial txes)")
     {
-      rct::key ringct{};
-      lwsf::internal::backend::keypair tx_key{};
-      lwsf::internal::backend::keypair output_key{};
-      crypto::generate_keys(tx_key.pub, tx_key.sec);
-      const crypto::hash tx_hash = crypto::rand<crypto::hash>();
+      const auto src_out = transaction_details::make(*wallet, 3);
+      const auto src_out2 = transaction_details::make(*wallet);
+      const crypto::hash failed_id = crypto::rand<crypto::hash>();
+      const crypto::hash tx_hash0 = crypto::rand<crypto::hash>();
+      const crypto::hash tx_hash1 = crypto::rand<crypto::hash>();
+      const crypto::hash tx_hash2 = crypto::rand<crypto::hash>();
+      const crypto::hash tx_hash3 = crypto::rand<crypto::hash>();
       const crypto::hash prefix_hash = crypto::rand<crypto::hash>();
       {
-        crypto::secret_key scalar{};
-        crypto::key_derivation derived{};
-        EXPECT(crypto::generate_key_derivation(tx_key.pub, wallet->primary.view.sec, derived));
-        EXPECT(crypto::derive_public_key(derived, 3, wallet->primary.spend.pub, output_key.pub));
-        crypto::derive_secret_key(derived, 3, wallet->primary.spend.sec, output_key.sec);
-
-        crypto::derivation_to_scalar(derived, 3, scalar);
-
-        rct::ecdhTuple commitment{};
-        rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-        ringct = commitment.mask;
+        // fake a spend
+        const auto tx = std::make_shared<lwsf::internal::backend::transaction>();
+        EXPECT(wallet->primary.txes.try_emplace(failed_id, tx).second);
+        tx->description = "foobar";
+        auto spend = tx->spends.try_emplace(src_out.image);
+        EXPECT(spend.second);
+        spend.first->second.output_pub = src_out.output_key.pub;
       }
 
       const std::string tx_sync =
@@ -1615,13 +1661,71 @@ LWS_CASE("backend::wallet /feed (websocket)")
           "lookahead": {"maj_i": 50, "min_i": 200}
         })";
 
+      const std::string mempool1 =
+        R"({
+          "amount": 2565,
+          "fee": 105,
+          "unlock_time": 5000,
+          "mixin": 16,
+          "rct": ")" + to_hex(src_out.ringct) + R"(",
+          "hash": ")" + to_hex(tx_hash0) + R"(",
+          "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
+          "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+          "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+          "index": 3
+        })";
+
+      const std::string mempool2 =
+        R"({
+          "amount": 2566,
+          "fee": 105,
+          "unlock_time": 5000,
+          "mixin": 16,
+          "rct": ")" + to_hex(src_out.ringct) + R"(",
+          "hash": ")" + to_hex(tx_hash1) + R"(",
+          "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
+          "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+          "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+          "index": 3
+        })";
+
+      const std::string mempool3 =
+        R"({
+          "amount": 1,
+          "fee": 105,
+          "unlock_time": 5000,
+          "mixin": 16,
+          "rct": ")" + to_hex(src_out2.ringct) + R"(",
+          "hash": ")" + to_hex(tx_hash3) + R"(",
+          "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
+          "public_key": ")" + to_hex(src_out2.output_key.pub) + R"(",
+          "tx_pub_key": ")" + to_hex(src_out2.tx_key.pub) + R"(",
+          "index": 0
+        })";
+
       const std::string blocks =
         R"({
           "scan_start": 950,
           "scan_end": 975,
           "blockchain_height": 1001,
           "transactions": [{
-            "hash": ")" + to_hex(tx_hash) + R"(",
+            "hash": ")" + to_hex(tx_hash2) + R"(",
+            "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
+            "timestamp": 9000,
+            "fee": 105,
+            "unlock_time": 5000,
+            "height": 962,
+            "mixin": 16,
+            "receives": [{
+              "amount": 2567,
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "index": 3,
+              "id": {"legacy": {"amount": 0, "index": 1002}},
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "rct": ")" + to_hex(src_out.ringct) + R"("
+            }]
+          },{
+            "hash": ")" + to_hex(tx_hash1) + R"(",
             "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
             "timestamp": 9000,
             "fee": 105,
@@ -1630,16 +1734,36 @@ LWS_CASE("backend::wallet /feed (websocket)")
             "mixin": 16,
             "receives": [{
               "amount": 2566,
-              "public_key": ")" + to_hex(output_key.pub) + R"(",
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
+              "index": 3,
+              "id": {"legacy": {"amount": 0, "index": 1001}},
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "rct": ")" + to_hex(src_out.ringct) + R"("
+            }],
+            "spends": [{
+               "id": {"legacy": {"amount": 0, "index": 1000}},
+               "key_image": ")" + to_hex(src_out.image) + R"("
+            }]
+          },{
+            "hash": ")" + to_hex(tx_hash0) + R"(",
+            "prefix_hash": ")" + to_hex(prefix_hash) + R"(",
+            "timestamp": 9000,
+            "fee": 105,
+            "unlock_time": 5000,
+            "height": 960,
+            "mixin": 16,
+            "receives": [{
+              "amount": 2565,
+              "public_key": ")" + to_hex(src_out.output_key.pub) + R"(",
               "index": 3,
               "id": {"legacy": {"amount": 0, "index": 1000}},
-              "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-              "rct": ")" + to_hex(ringct) + R"("
+              "tx_pub_key": ")" + to_hex(src_out.tx_key.pub) + R"(",
+              "rct": ")" + to_hex(src_out.ringct) + R"("
             }]
           }]
         })";
 
-      const std::string warning = R"({"msg": "e", "height": 960, "code": 4})";
+      const std::string warning = R"({"msg": "e", "height": 961, "code": 4})";
 
       frame->requests = {
         {"/login", ""},
@@ -1697,10 +1821,16 @@ LWS_CASE("backend::wallet /feed (websocket)")
       EXPECT(wallet->primary.scan_height == 950);
       EXPECT(wallet->primary.requested_start == 900);
       EXPECT(wallet->blockchain_height == 1000);
-      EXPECT(wallet->primary.txes.empty());
+      EXPECT(wallet->primary.txes.size() == 1);
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(!tx->failed);
+      }
 
       lwsf_test::net::push::async_pub(
-        frame->ws, "blocks:" + to_msgpack(blocks), [&] (auto err) { EXPECT(!err); }
+        frame->ws, "mempool:" + to_msgpack(mempool1), [&] (auto err) { EXPECT(!err); }
       );
 
       while (refreshed <= 1)
@@ -1720,42 +1850,48 @@ LWS_CASE("backend::wallet /feed (websocket)")
       EXPECT(wallet->subaddress_error == std::error_code{});
       EXPECT(wallet->import_error == std::error_code{});
       EXPECT(wallet->primary.restore_height == 900);
-      EXPECT(wallet->primary.scan_height == 975);
+      EXPECT(wallet->primary.scan_height == 950);
       EXPECT(wallet->primary.requested_start == 900);
-      EXPECT(wallet->blockchain_height == 1001);
-      EXPECT(wallet->primary.txes.size() == 1);
-      EXPECT(wallet->primary.txes.count(tx_hash) == 1);
-      const auto tx = wallet->primary.txes.at(tx_hash);
-      EXPECT(tx != nullptr);
-      EXPECT(tx->spends.empty());
-      EXPECT(tx->receives.size() == 1);
-      EXPECT(tx->receives.count(output_key.pub) == 1);
-      const auto& in = tx->receives.at(output_key.pub);
-      EXPECT(in.global_index == 1000);
-      EXPECT(in.amount == 2566);
-      EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
-      EXPECT(in.index == 3);
-      EXPECT(bool(in.rct_mask));
-      EXPECT(in.rct_mask.value_or(rct::key{}) == ringct);
-      EXPECT(in.tx_pub == tx_key.pub);
-      EXPECT(tx->transfers.empty());
-      EXPECT(tx->description.empty());
-      EXPECT(bool(tx->timestamp));
-      EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
-      EXPECT(bool(tx->height));
-      EXPECT(tx->height.value_or(0) == 961);
-      EXPECT(tx->amount == 2566);
-      EXPECT(tx->fee == 105);
-      EXPECT(tx->unlock_time == 5000);
-      EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
-      EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
-      EXPECT(tx->id == tx_hash);
-      EXPECT(tx->prefix == prefix_hash);
-      EXPECT(tx->coinbase == false);
-      EXPECT(tx->failed == false);
+      EXPECT(wallet->blockchain_height == 1000);
+      EXPECT(wallet->primary.txes.size() == 2);
+      EXPECT(wallet->primary.txes.count(tx_hash0) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash0);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 2565);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 2565);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash0);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(!tx->failed);
+      }
 
       lwsf_test::net::push::async_pub(
-        frame->ws, "warning:" + to_msgpack(warning), [&] (auto err) { EXPECT(!err); }
+        frame->ws, "mempool:" + to_msgpack(mempool2), [&] (auto err) { EXPECT(!err); }
       );
 
       while (refreshed <= 2)
@@ -1775,55 +1911,443 @@ LWS_CASE("backend::wallet /feed (websocket)")
       EXPECT(wallet->subaddress_error == std::error_code{});
       EXPECT(wallet->import_error == std::error_code{});
       EXPECT(wallet->primary.restore_height == 900);
-      EXPECT(wallet->primary.scan_height == 960);
+      EXPECT(wallet->primary.scan_height == 950);
       EXPECT(wallet->primary.requested_start == 900);
-      EXPECT(wallet->blockchain_height == 960);
-      EXPECT(wallet->primary.txes.empty());
-    }
+      EXPECT(wallet->blockchain_height == 1000);
+      EXPECT(wallet->primary.txes.size() == 2);
+      EXPECT(wallet->primary.txes.count(tx_hash1) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash1);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 2566);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 2566);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash1);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(!tx->failed);
+      }
 
+      lwsf_test::net::push::async_pub(
+        frame->ws, "mempool:" + to_msgpack(mempool2), [&] (auto err) { EXPECT(!err); }
+      );
+
+      while (refreshed <= 3)
+      {
+        io.restart();
+        io.run_one();
+      }
+
+      EXPECT(refreshed == 4);
+      EXPECT(result == std::error_code{});
+      EXPECT(ws_result == std::error_code{});
+      EXPECT(!wallet->feed_disabled);
+      EXPECT(wallet->on_feed_fail);
+      EXPECT(wallet->on_feed_refresh);
+      EXPECT(wallet->refresh_error == std::error_code{});
+      EXPECT(wallet->lookahead_error == std::error_code{});
+      EXPECT(wallet->subaddress_error == std::error_code{});
+      EXPECT(wallet->import_error == std::error_code{});
+      EXPECT(wallet->primary.restore_height == 900);
+      EXPECT(wallet->primary.scan_height == 950);
+      EXPECT(wallet->primary.requested_start == 900);
+      EXPECT(wallet->blockchain_height == 1000);
+      EXPECT(wallet->primary.txes.size() == 2);
+      EXPECT(wallet->primary.txes.count(tx_hash1) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash1);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 2566);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 2566);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash1);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(!tx->failed);
+      }
+
+      lwsf_test::net::push::async_pub(
+        frame->ws, "mempool:" + to_msgpack(mempool3), [&] (auto err) { EXPECT(!err); }
+      );
+
+      while (refreshed <= 4)
+      {
+        io.restart();
+        io.run_one();
+      }
+
+      EXPECT(refreshed == 5);
+      EXPECT(result == std::error_code{});
+      EXPECT(ws_result == std::error_code{});
+      EXPECT(!wallet->feed_disabled);
+      EXPECT(wallet->on_feed_fail);
+      EXPECT(wallet->on_feed_refresh);
+      EXPECT(wallet->refresh_error == std::error_code{});
+      EXPECT(wallet->lookahead_error == std::error_code{});
+      EXPECT(wallet->subaddress_error == std::error_code{});
+      EXPECT(wallet->import_error == std::error_code{});
+      EXPECT(wallet->primary.restore_height == 900);
+      EXPECT(wallet->primary.scan_height == 950);
+      EXPECT(wallet->primary.requested_start == 900);
+      EXPECT(wallet->blockchain_height == 1000);
+      EXPECT(wallet->primary.txes.size() == 3);
+      EXPECT(wallet->primary.txes.count(tx_hash1) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash1);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 2566);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 2566);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash1);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(tx_hash3) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash3);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out2.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out2.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 1);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 0);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out2.ringct);
+        EXPECT(in.tx_pub == src_out2.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 1);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash3);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(!tx->failed);
+      }
+
+      lwsf_test::net::push::async_pub(
+        frame->ws, "blocks:" + to_msgpack(blocks), [&] (auto err) { EXPECT(!err); }
+      );
+
+      while (refreshed <= 5)
+      {
+        io.restart();
+        io.run_one();
+      }
+
+      EXPECT(refreshed == 6);
+      EXPECT(result == std::error_code{});
+      EXPECT(ws_result == std::error_code{});
+      EXPECT(!wallet->feed_disabled);
+      EXPECT(wallet->on_feed_fail);
+      EXPECT(wallet->on_feed_refresh);
+      EXPECT(wallet->refresh_error == std::error_code{});
+      EXPECT(wallet->lookahead_error == std::error_code{});
+      EXPECT(wallet->subaddress_error == std::error_code{});
+      EXPECT(wallet->import_error == std::error_code{});
+      EXPECT(wallet->primary.restore_height == 900);
+      EXPECT(wallet->primary.scan_height == 975);
+      EXPECT(wallet->primary.requested_start == 900);
+      EXPECT(wallet->blockchain_height == 1001);
+      EXPECT(wallet->primary.txes.size() == 4);
+      EXPECT(wallet->primary.txes.count(tx_hash0) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash0);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == 1000);
+        EXPECT(in.amount == 2565);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(bool(tx->timestamp));
+        EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
+        EXPECT(bool(tx->height));
+        EXPECT(tx->height.value_or(0) == 960);
+        EXPECT(tx->amount == 2565);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash0);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(tx_hash1) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash1);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->receives.empty());
+        EXPECT(tx->spends.size() == 1);
+        const auto& out = tx->spends.at(src_out.image);
+        EXPECT(out.amount == 2565);
+        EXPECT(out.sender == lwsf::internal::rpc::address_meta{});
+        EXPECT(out.tx_pub == src_out.tx_key.pub);
+        EXPECT(out.output_pub == src_out.output_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(bool(tx->timestamp));
+        EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
+        EXPECT(bool(tx->height));
+        EXPECT(tx->height.value_or(0) == 961);
+        EXPECT(tx->amount == 2460);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_Out);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash1);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(tx_hash3) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash3);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out2.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out2.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 1);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 0);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out2.ringct);
+        EXPECT(in.tx_pub == src_out2.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 1);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash3);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->failed);
+      }
+
+      lwsf_test::net::push::async_pub(
+        frame->ws, "warning:" + to_msgpack(warning), [&] (auto err) { EXPECT(!err); }
+      );
+
+      while (refreshed <= 6)
+      {
+        io.restart();
+        io.run_one();
+      }
+
+      EXPECT(refreshed == 7);
+      EXPECT(result == std::error_code{});
+      EXPECT(ws_result == std::error_code{});
+      EXPECT(!wallet->feed_disabled);
+      EXPECT(wallet->on_feed_fail);
+      EXPECT(wallet->on_feed_refresh);
+      EXPECT(wallet->refresh_error == std::error_code{});
+      EXPECT(wallet->lookahead_error == std::error_code{});
+      EXPECT(wallet->subaddress_error == std::error_code{});
+      EXPECT(wallet->import_error == std::error_code{});
+      EXPECT(wallet->primary.restore_height == 900);
+      EXPECT(wallet->primary.scan_height == 961);
+      EXPECT(wallet->primary.requested_start == 900);
+      EXPECT(wallet->blockchain_height == 961);
+      EXPECT(wallet->primary.txes.size() == 4);
+      EXPECT(wallet->primary.txes.count(tx_hash0) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash0);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out.output_key.pub);
+        EXPECT(in.global_index == 1000);
+        EXPECT(in.amount == 2565);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 3);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out.ringct);
+        EXPECT(in.tx_pub == src_out.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(bool(tx->timestamp));
+        EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
+        EXPECT(bool(tx->height));
+        EXPECT(tx->height.value_or(0) == 960);
+        EXPECT(tx->amount == 2565);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash0);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(tx_hash1) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash1);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->receives.empty());
+        EXPECT(tx->spends.size() == 1);
+        const auto& out = tx->spends.at(src_out.image);
+        EXPECT(out.amount == 2565);
+        EXPECT(out.sender == lwsf::internal::rpc::address_meta{});
+        EXPECT(out.tx_pub == src_out.tx_key.pub);
+        EXPECT(out.output_pub == src_out.output_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
+        EXPECT(tx->height.value_or(0) == 961);
+        EXPECT(tx->amount == 2460);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_Out);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash1);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(tx_hash3) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(tx_hash3);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->spends.empty());
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out2.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out2.output_key.pub);
+        EXPECT(in.global_index == lwsf::internal::rpc::feed_tx::txpool());
+        EXPECT(in.amount == 1);
+        EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
+        EXPECT(in.index == 0);
+        EXPECT(bool(in.rct_mask));
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out2.ringct);
+        EXPECT(in.tx_pub == src_out2.tx_key.pub);
+        EXPECT(tx->transfers.empty());
+        EXPECT(tx->description.empty());
+        EXPECT(!tx->timestamp.has_value());
+        EXPECT(!tx->height.has_value());
+        EXPECT(tx->amount == 1);
+        EXPECT(tx->fee == 105);
+        EXPECT(tx->unlock_time == 5000);
+        EXPECT(tx->direction == Monero::TransactionInfo::Direction_In);
+        EXPECT(std::get_if<lwsf::internal::rpc::empty>(std::addressof(tx->payment_id)));
+        EXPECT(tx->id == tx_hash3);
+        EXPECT(tx->prefix == prefix_hash);
+        EXPECT(tx->coinbase == false);
+        EXPECT(tx->failed == false);
+      }
+      EXPECT(wallet->primary.txes.count(failed_id) == 1);
+      {
+        const auto tx = wallet->primary.txes.at(failed_id);
+        EXPECT(tx != nullptr);
+        EXPECT(tx->failed);
+      }
+    }
+    
     SECTION("feed sync (initial txes)")
     {
-      rct::key ringct{};
-      rct::key ringct2{};
-      crypto::key_image image{};
-      lwsf::internal::backend::keypair tx_key{};
-      lwsf::internal::backend::keypair tx_key2{};
-      lwsf::internal::backend::keypair output_key{};
-      lwsf::internal::backend::keypair output_key2{};
-      crypto::generate_keys(tx_key.pub, tx_key.sec);
-      crypto::generate_keys(tx_key2.pub, tx_key2.sec);
+      const auto src_out1 = transaction_details::make(*wallet, 0);
+      const auto src_out2 = transaction_details::make(*wallet, 3);
       const crypto::hash8 pid = crypto::rand<crypto::hash8>();
       const crypto::hash tx_hash = crypto::rand<crypto::hash>();
       const crypto::hash tx_hash2 = crypto::rand<crypto::hash>();
       const crypto::hash prefix_hash = crypto::rand<crypto::hash>();
       const crypto::hash prefix_hash2 = crypto::rand<crypto::hash>();
-      {
-        crypto::secret_key scalar{};
-        crypto::key_derivation derived{};
-        EXPECT(crypto::generate_key_derivation(tx_key.pub, wallet->primary.view.sec, derived));
-        EXPECT(crypto::derive_public_key(derived, 0, wallet->primary.spend.pub, output_key.pub));
-        crypto::derive_secret_key(derived, 0, wallet->primary.spend.sec, output_key.sec);
-        crypto::generate_key_image(output_key.pub, output_key.sec, image);
-
-        crypto::derivation_to_scalar(derived, 0, scalar);
-
-        rct::ecdhTuple commitment{};
-        rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-        ringct = commitment.mask;
-      }
-      {
-        crypto::secret_key scalar{};
-        crypto::key_derivation derived{};
-        EXPECT(crypto::generate_key_derivation(tx_key2.pub, wallet->primary.view.sec, derived));
-        EXPECT(crypto::derive_public_key(derived, 3, wallet->primary.spend.pub, output_key2.pub));
-        crypto::derive_secret_key(derived, 3, wallet->primary.spend.sec, output_key2.sec);
-
-        crypto::derivation_to_scalar(derived, 3, scalar);
-
-        rct::ecdhTuple commitment{};
-        rct::ecdhDecode(commitment, rct::sk2rct(scalar), true);
-        ringct2 = commitment.mask;
-      }
 
       const std::string tx_sync =
         R"({
@@ -1842,11 +2366,11 @@ LWS_CASE("backend::wallet /feed (websocket)")
               "mixin": 16,
               "receives": [{
                 "amount": 1366,
-                "public_key": ")" + to_hex(output_key.pub) + R"(",
+                "public_key": ")" + to_hex(src_out1.output_key.pub) + R"(",
                 "index": 0,
                 "id": {"legacy": {"amount": 0, "index": 1000}},
-                "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-                "rct": ")" + to_hex(ringct) + R"("
+                "tx_pub_key": ")" + to_hex(src_out1.tx_key.pub) + R"(",
+                "rct": ")" + to_hex(src_out1.ringct) + R"("
               }]
             },{
               "hash": ")" + to_hex(tx_hash2) + R"(",
@@ -1860,22 +2384,22 @@ LWS_CASE("backend::wallet /feed (websocket)")
               "receives": [
                 {
                   "amount": 566,
-                  "public_key": ")" + to_hex(output_key.pub) + R"(",
+                  "public_key": ")" + to_hex(src_out1.output_key.pub) + R"(",
                   "index": 0,
                   "id": {"legacy": {"amount": 0, "index": 2000}},
-                  "tx_pub_key": ")" + to_hex(tx_key.pub) + R"(",
-                  "rct": ")" + to_hex(ringct) + R"("
+                  "tx_pub_key": ")" + to_hex(src_out1.tx_key.pub) + R"(",
+                  "rct": ")" + to_hex(src_out1.ringct) + R"("
                 },{
                   "amount": 655,
-                  "public_key": ")" + to_hex(output_key2.pub) + R"(",
+                  "public_key": ")" + to_hex(src_out2.output_key.pub) + R"(",
                   "index": 3,
                   "id": {"legacy": {"amount": 0, "index": 2001}},
-                  "tx_pub_key": ")" + to_hex(tx_key2.pub) + R"(",
-                  "rct": ")" + to_hex(ringct2) + R"("
+                  "tx_pub_key": ")" + to_hex(src_out2.tx_key.pub) + R"(",
+                  "rct": ")" + to_hex(src_out2.ringct) + R"("
                 }
               ], "spends": [{
                 "id": {"legacy": {"amount": 0, "index": 1000}},
-                "key_image": ")" + to_hex(image) + R"("
+                "key_image": ")" + to_hex(src_out1.image) + R"("
               }]
             }
           ]
@@ -1946,15 +2470,15 @@ LWS_CASE("backend::wallet /feed (websocket)")
         EXPECT(tx != nullptr);
         EXPECT(tx->spends.empty());
         EXPECT(tx->receives.size() == 1);
-        EXPECT(tx->receives.count(output_key.pub) == 1);
-        const auto& in = tx->receives.at(output_key.pub);
+        EXPECT(tx->receives.count(src_out1.output_key.pub) == 1);
+        const auto& in = tx->receives.at(src_out1.output_key.pub);
         EXPECT(in.global_index == 1000);
         EXPECT(in.amount == 1366);
         EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
         EXPECT(in.index == 0);
         EXPECT(bool(in.rct_mask));
-        EXPECT(in.rct_mask.value_or(rct::key{}) == ringct);
-        EXPECT(in.tx_pub == tx_key.pub);
+        EXPECT(in.rct_mask.value_or(rct::key{}) == src_out1.ringct);
+        EXPECT(in.tx_pub == src_out1.tx_key.pub);
         EXPECT(tx->transfers.empty());
         EXPECT(tx->description.empty());
         EXPECT(bool(tx->timestamp));
@@ -1975,34 +2499,23 @@ LWS_CASE("backend::wallet /feed (websocket)")
         const auto tx = wallet->primary.txes.at(tx_hash2);
         EXPECT(tx != nullptr);
         EXPECT(tx->spends.size() == 1);
-        EXPECT(tx->spends.count(image) == 1);
-        const auto& out = tx->spends.at(image);
+        EXPECT(tx->spends.count(src_out1.image) == 1);
+        const auto& out = tx->spends.at(src_out1.image);
         EXPECT(out.amount == 1366);
         EXPECT(out.sender == lwsf::internal::rpc::address_meta{});
-        EXPECT(out.tx_pub == tx_key.pub);
-        EXPECT(out.output_pub == output_key.pub);
-        EXPECT(tx->receives.size() == 2);
-        EXPECT(tx->receives.count(output_key.pub) == 1);
-        EXPECT(tx->receives.count(output_key2.pub) == 1);
+        EXPECT(out.tx_pub == src_out1.tx_key.pub);
+        EXPECT(out.output_pub == src_out1.output_key.pub);
+        EXPECT(tx->receives.size() == 1);
+        EXPECT(tx->receives.count(src_out2.output_key.pub) == 1);
         {
-          const auto& in = tx->receives.at(output_key.pub);
-          EXPECT(in.global_index == 2000);
-          EXPECT(in.amount == 566);
-          EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
-          EXPECT(in.index == 0);
-          EXPECT(bool(in.rct_mask));
-          EXPECT(in.rct_mask.value_or(rct::key{}) == ringct);
-          EXPECT(in.tx_pub == tx_key.pub);
-        }
-        {
-          const auto& in = tx->receives.at(output_key2.pub);
+          const auto& in = tx->receives.at(src_out2.output_key.pub);
           EXPECT(in.global_index == 2001);
           EXPECT(in.amount == 655);
           EXPECT(in.recipient == lwsf::internal::rpc::address_meta{});
           EXPECT(in.index == 3);
           EXPECT(bool(in.rct_mask));
-          EXPECT(in.rct_mask.value_or(rct::key{}) == ringct2);
-          EXPECT(in.tx_pub == tx_key2.pub);
+          EXPECT(in.rct_mask.value_or(rct::key{}) == src_out2.ringct);
+          EXPECT(in.tx_pub == src_out2.tx_key.pub);
         }
         EXPECT(tx->transfers.empty());
         EXPECT(tx->description.empty());
@@ -2010,7 +2523,7 @@ LWS_CASE("backend::wallet /feed (websocket)")
         EXPECT(tx->timestamp.value_or(std::chrono::system_clock::time_point{}) == std::chrono::system_clock::time_point{std::chrono::seconds{9000}});
         EXPECT(bool(tx->height));
         EXPECT(tx->height.value_or(0) == 1961);
-        EXPECT(tx->amount == 40);
+        EXPECT(tx->amount == 606);
         EXPECT(tx->fee == 105);
         EXPECT(tx->unlock_time == 5000);
         EXPECT(tx->direction == Monero::TransactionInfo::Direction_Out);

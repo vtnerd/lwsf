@@ -31,7 +31,7 @@ target_include_directories(lwsf-unit-framework PUBLIC "${lwsf_SOURCE_DIR}/src" "
 target_link_libraries(lwsf-unit-framework)
 
 set (EXTRA_TESTS "")
-if (LWSF_MASTER_ENABLE AND NOT LWSF_SANITIZER STREQUAL "address")
+if (LWSF_MASTER_ENABLE)
   set(EXTRA_TESTS "wallet_manager.test.cpp")
 endif ()
 
@@ -39,5 +39,5 @@ add_executable(lwsf-unit main.cpp backend.test.cpp rpc.test.cpp ${EXTRA_TESTS})
 
 add_subdirectory(net)
 add_subdirectory(utils)
-target_link_libraries(lwsf-unit lwsf-api lwsf-unit-framework lwsf-unit-net lwsf-unit-utils monero::libraries)
+target_link_libraries(lwsf-unit lwsf-api lwsf-wire-msgpack lwsf-unit-framework lwsf-unit-net lwsf-unit-utils monero::libraries)
 add_test(NAME lwsf-unit COMMAND lwsf-unit -v)

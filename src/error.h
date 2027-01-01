@@ -47,6 +47,7 @@ namespace lwsf
     configuration,      //!< Bad Configuration
     create,             //!< Account creation not possible
     decryption,         //!< Failed to decrypt data
+    duplicate_spend,    //!< Server claim output was spent twice
     feed,               //!< '/feed' websocket had error requiring restart
     feed_missing_output,//!< '/feed' websocket sent spend without receive
     import_fee,         //!< `import_wallet_request` has fee
