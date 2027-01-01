@@ -45,6 +45,7 @@
 #include "net/websocket.h"
 #include "ringct/rctOps.h"
 #include "utils/ascii.h"
+#include "utils/onetime.h"
 #include "wire.h"
 #include "wire/adapted/crypto.h"
 #include "wire/adapted/pair.h"
@@ -58,6 +59,14 @@ namespace Monero
   LWSF_WIRE_AS_INTEGER(TransactionInfo::Direction);
   LWSF_WIRE_AS_INTEGER(Monero::NetworkType);
 }
+
+#ifndef LWSF_MASTER_ENABLE
+namespace crypto
+{
+  bool operator<(const key_image &p1, const key_image &p2) { return memcmp(&p1, &p2, sizeof(key_image)) < 0; }
+  bool operator>(const key_image &p1, const key_image &p2) { return p2 < p1; }
+}
+#endif
 
 namespace lwsf { namespace config
 {
@@ -88,6 +97,30 @@ namespace lwsf { namespace internal { namespace backend
     constexpr const auto rpc_max_subaddresses = http::error(409);
     constexpr const auto rpc_internal_error = http::error(500);
     constexpr const auto rpc_not_implemented = http::error(501);
+
+    struct by_height_
+    {
+      template<typename T, typename U>
+      bool operator()(const T& left, const U& right) const noexcept
+      {
+        static_assert(std::is_integral<decltype(left.height)>(), "optional types sort incorrectly");
+        static_assert(std::is_integral<decltype(right.height)>(), "optional types sort incorrectly");
+        return left.height < right.height;
+      }
+    };
+    constexpr const by_height_ by_height;
+
+    struct by_global_index_
+    {
+      template<typename T, typename U>
+      bool operator()(const T& left, const U& right) const noexcept
+      {
+        static_assert(std::is_enum<decltype(left.global_index)>(), "optional types sort incorrectly");
+        static_assert(std::is_enum<decltype(right.global_index)>(), "optional types sort incorrectly");
+        return left.global_index < right.global_index;
+      }
+    };
+    constexpr const by_global_index_ by_global_index{};
 
     template<typename T, typename U>
     std::uint32_t add_uint32_clamp(const T index, const U lookahead)
@@ -370,26 +403,31 @@ namespace lwsf { namespace internal { namespace backend
       }
     }
 
-    crypto::secret_key get_spend_secret(const account& self, const boost::optional<rpc::address_meta>& index)
-    {
-      if (!index || index->is_default())
-        return self.spend.sec;
-
-      // m = Hs(a || index_major || index_minor)
-      const crypto::secret_key m = get_subaddress_secret_key(self.view.sec, index->maj_i, index->min_i);
-
-      // D = B + M
-      crypto::secret_key out;
-      sc_add(ec_to_bytes(out), ec_to_bytes(m), ec_to_bytes(self.spend.sec));
-      return out;
-    }
-
     //! \return True if used subaddresses has been increased
     bool need_expansion(const account& self, const rpc::address_meta& sub)
     {
       if (self.subaccounts.size() <= sub.maj_i)
         return true;
       return self.subaccounts[sub.maj_i].last < sub.min_i; // last is inclusive
+    }
+
+    template<typename T>
+    bool is_spendable(const account& self, const T& source)
+    {
+      crypto::key_derivation derivation{};
+      if (!crypto::generate_key_derivation(source.tx_pub_key, self.view.sec, derivation))
+        return false;
+
+      crypto::public_key spend_pub{};
+      const crypto::secret_key spend_sec = self.get_spend_secret(source.recipient);
+      if (!crypto::secret_key_to_public_key(spend_sec, spend_pub))
+        return false;
+
+      crypto::public_key output_pub{};
+      if (!crypto::derive_public_key(derivation, source.index, spend_pub, output_pub))
+        return false;
+
+      return output_pub == source.public_key;
     }
 
     boost::optional<crypto::public_key> is_real_spend(const account& self, const rpc::transaction_spend& source)
@@ -399,7 +437,7 @@ namespace lwsf { namespace internal { namespace backend
         return boost::none;
 
       crypto::public_key spend_pub{};
-      const crypto::secret_key spend_sec = get_spend_secret(self, source.sender);
+      const crypto::secret_key spend_sec = self.get_spend_secret(source.sender);
       if (!crypto::secret_key_to_public_key(spend_sec, spend_pub))
         return boost::none;
 
@@ -495,7 +533,7 @@ namespace lwsf { namespace internal { namespace backend
       }
     };
 
-    merge_results merge_response(wallet& self, const rpc::get_address_txs& source, const rpc::get_unspent_outs_response& unspents)
+    merge_results merge_response(wallet& self, const rpc::get_address_txs& source, rpc::get_unspent_outs_response unspents)
     {
       // Remember that this function provides the strong exception guarantee.
 
@@ -549,6 +587,7 @@ namespace lwsf { namespace internal { namespace backend
         }
       }
 
+      detect_duplicate unique{};
       for (const auto& tx : source.transactions)
       {
         auto inserted = updated_txes.try_emplace(tx.hash, nullptr);
@@ -570,6 +609,9 @@ namespace lwsf { namespace internal { namespace backend
 
           for (const auto& spend : inserted.first->second->spends)
           {
+            if (!unique.spent.try_emplace(spend.second.output_pub, spend.second.amount).second)
+              throw std::runtime_error{"Server sent duplicate spend, fatal"};
+
             for (auto range = images.equal_range(spend.first); range.first != range.second; ++range.first)
             {
               if (inserted.first->second->id != range.first->second->id)
@@ -578,17 +620,39 @@ namespace lwsf { namespace internal { namespace backend
           }
         }
         else
-          updated_txes.erase(tx.hash);
+          updated_txes.erase(inserted.first);
       }
 
+      std::sort(unspents.outputs.begin(), unspents.outputs.end(), by_global_index);
       for (const auto& output : unspents.outputs)
       {
         auto iter = updated_txes.find(output.tx_hash);
         if (iter != updated_txes.end())
         {
-          const auto sub = merge_output(iter->second, output, self.primary.view.sec);
-          if (need_expansion(self.primary, sub))
-            out.merge_subaddr(sub);
+          const auto tx = iter->second;
+          LWSF_VERIFY(tx);
+          if (is_spendable(self.primary, output) && unique.is_preferred(updated_txes, output.tx_hash, output.public_key, std::uint64_t(output.amount)))
+          {
+            const auto sub = merge_output(tx, output, self.primary.view.sec);
+            if (need_expansion(self.primary, sub))
+              out.merge_subaddr(sub);
+          }
+          else if (tx->direction == Monero::TransactionInfo::Direction_In)
+          {
+            const bool flipped = tx->amount <= std::uint64_t(output.amount);
+            tx->amount -= std::uint64_t(output.amount);
+            if (flipped)
+            {
+              tx->amount = -tx->amount;
+              tx->direction = Monero::TransactionInfo::Direction_Out;
+            }
+
+            // do not use iter `is_preferred` could touch map
+            if (!tx->amount && tx->spends.empty())
+              updated_txes.erase(output.tx_hash);
+          }
+          else
+            tx->amount += std::uint64_t(output.amount);
         }
       } 
 
@@ -776,21 +840,13 @@ namespace lwsf { namespace internal { namespace backend
         out.first.blockchain_height = src.blockchain_height;
         out.first.lookahead = src.lookahead;
 
-        std::sort(
-          src.transactions.begin(), src.transactions.end(),
-          [] (const auto& lhs, const auto& rhs) 
-          {
-            static_assert(std::is_integral<decltype(lhs.height)>(), "optional types sort incorrectly");
-            return lhs.height < rhs.height;
-          }
-        );
-
-        std::map<rpc::feed_tx::output_id, rpc::feed_tx::receive> receives;
+        std::map<rpc::feed_tx::output_id, rpc::feed_tx::receive const*> receives;
+        std::sort(src.transactions.begin(), src.transactions.end(), by_height);
         for (const auto& orig : src.transactions)
         {
           for (const auto& receive : orig.receives)
           {
-            receives.emplace(receive.id, receive);
+            receives.emplace(receive.id, std::addressof(receive));
             out.second.outputs.emplace_back(receive, orig);
           }
 
@@ -800,7 +856,8 @@ namespace lwsf { namespace internal { namespace backend
             const auto receive = receives.find(orig_spend.id);
             if (receive == receives.end())
               return {error::feed_missing_output};
-            tx.spent_outputs.emplace_back(orig_spend, receive->second);
+            LWSF_VERIFY(receive->second);
+            tx.spent_outputs.emplace_back(orig_spend, *(receive->second));
           }
         }
 
@@ -872,57 +929,97 @@ namespace lwsf { namespace internal { namespace backend
         }
 
         LWSF_VERIFY(lock.owns_lock());
+        detect_duplicate unique{};
+        std::set<std::shared_ptr<transaction>> mempool;
         std::map<rpc::feed_tx::output_id, std::shared_ptr<transaction>> receives;
         std::unordered_map<crypto::hash, std::shared_ptr<transaction>> updated;
         std::unordered_multimap<crypto::key_image, std::shared_ptr<transaction>> images;
         updated.reserve(self.primary.txes.size() + msg->transactions.size());
+
         for (const auto& tx : self.primary.txes)
         {
+          LWSF_VERIFY(tx.second);
           auto elem = updated.try_emplace(tx.first, std::make_shared<transaction>(*tx.second));
           for (const auto& receive : elem.first->second->receives)
-            receives.emplace(receive.second.get_output_id(), elem.first->second);
+          {
+            receives.try_emplace(receive.second.get_output_id(), elem.first->second);
+            if (tx.second->height.has_value())
+              LWSF_VERIFY(unique.onetimes.try_emplace(receive.first, tx.first).second);
+            else // mempool might be replaced
+              mempool.emplace(elem.first->second);
+          }
           for (const auto& spend : elem.first->second->spends)
+          {
             images.emplace(spend.first, elem.first->second);
+            if (!tx.second->failed)
+              LWSF_VERIFY(unique.spent.try_emplace(spend.second.output_pub, spend.second.amount).second);
+          }
         }
 
+        const auto get_receive = [&receives] (const rpc::feed_tx::output_id& id)
+          -> std::pair<crypto::public_key, transfer_in> const*
+        {
+          const auto receive = receives.find(id);
+          if (receive == receives.end())
+            return nullptr;
+          LWSF_VERIFY(receive->second);
+          for (const auto& existing : receive->second->receives)
+          {
+            if (existing.second.get_output_id() == id)
+              return std::addressof(existing);
+          }
+          return nullptr;
+        };
+
+        const auto set_amount = [&updated] (transaction& out, const std::uint64_t receiving)
+        {
+          if (!out.receives.empty() || !out.spends.empty())
+          {
+            std::uint64_t spending = 0;
+            for (const auto& spend : out.spends)
+              spending += spend.second.amount;
+
+            if (out.fee <= spending)
+              spending -= out.fee;
+
+            if (receiving <= spending)
+            {
+              out.direction = Monero::TransactionInfo::Direction_Out;
+              out.amount = spending - receiving;
+            }
+            else
+            {
+              out.direction = Monero::TransactionInfo::Direction_In;
+              out.amount = receiving - spending;
+            }
+          }
+          else if (!out.has_metadata())
+            updated.erase(out.id);
+        };
+
+        // track real spends first to get accurate onetime usage
+        std::sort(msg->transactions.begin(), msg->transactions.end(), by_height);
         for (const auto& new_tx : msg->transactions)
         {
           auto tx = updated.try_emplace(new_tx.hash, nullptr).first;
           const bool is_new = !tx->second;
+          if (!is_new)
+            mempool.erase(tx->second);
           tx->second = std::make_shared<transaction>(new_tx, tx->second.get());
           if (is_new)
             merged.new_transactions.push_back(tx->second);
 
-          std::uint64_t receiving = 0;
+          // needed in case a spend comes in a later new block
           for (const auto& receive : new_tx.receives)
           {
-            receiving += receive.amount;
-            receives.emplace(receive.id, tx->second);
-            if (need_expansion(self.primary, receive.recipient))
-              merged.merge_subaddr(receive.recipient);
+            tx->second->receives.try_emplace(receive.public_key, receive);
+            receives.try_emplace(receive.id, tx->second);
           }
 
-          std::uint64_t spending = 0;
           for (const auto& spend : new_tx.spends)
           {
-            const auto receive = receives.find(spend.id);
-            if (receive == receives.end())
-            {
-              on_error(self, lock, error::feed_missing_output);
-              return false;
-            }
-
-            std::pair<crypto::public_key, transfer_in> const* output = nullptr;
-            for (const auto& existing : receive->second->receives)
-            {
-              if (existing.second.get_output_id() == spend.id)
-              {
-                output = std::addressof(existing);
-                break;
-              }
-            }
-
-            if (output == nullptr)
+            const auto output = get_receive(spend.id);
+            if (!output)
             {
               on_error(self, lock, error::feed_missing_output);
               return false;
@@ -930,32 +1027,67 @@ namespace lwsf { namespace internal { namespace backend
 
             if (is_real_spend(self.primary, {spend, output->second.as_receive(output->first)}))
             {
-              spending += output->second.amount;
               tx->second->spends.try_emplace(spend.key_image, output->second, output->first);
-              auto failed = images.equal_range(spend.key_image);
-              for ( ; failed.first != failed.second; ++failed.first)
-                failed.first->second->failed = true;
+              auto real_spend = unique.spent.try_emplace(output->first, output->second.amount);
+              if (!real_spend.second)
+              { // a pending tx
+                real_spend.first->second = output->second.amount;
+                for (auto set = images.equal_range(spend.key_image); set.first != set.second; ++set.first)
+                {
+                  LWSF_VERIFY(set.first->second);
+                  if (set.first->second->height.has_value())
+                  {
+                    on_error(self, lock, error::duplicate_spend);
+                    return false;
+                  }
+                  if (set.first->second->id != new_tx.hash)
+                    set.first->second->failed = true;
+                }
+              }
             }
           }
+        }
 
-          if (receiving || spending)
+        // reprocess now that spends have been handled to get accurate onetimes
+        for (const auto& new_tx : msg->transactions)
+        {
+          const auto iter = updated.find(new_tx.hash);
+          LWSF_VERIFY(iter != updated.end() && iter->second);
+          const auto tx = iter->second; // guard against erase
+
+          std::uint64_t receiving = 0;
+          for (const auto& receive : new_tx.receives)
           {
-            if (new_tx.fee <= spending)
-              spending -= new_tx.fee;
-
-            if (tx->second->amount <= spending)
+            if (is_spendable(self.primary, receive) && unique.is_preferred(updated, new_tx.hash, receive.public_key, receive.amount))
             {
-              tx->second->direction = Monero::TransactionInfo::Direction_Out;
-              tx->second->amount = spending - tx->second->amount;
+              receiving += receive.amount;
+              if (need_expansion(self.primary, receive.recipient))
+                merged.merge_subaddr(receive.recipient);
             }
             else
-            {
-              tx->second->direction = Monero::TransactionInfo::Direction_In;
-              tx->second->amount = tx->second->amount - spending;
-            }
+              tx->receives.erase(receive.public_key);
           }
-          else
-            updated.erase(new_tx.hash); // used solely as decoy in this tx
+
+          set_amount(*tx, receiving);
+        }
+
+        // prune/update mempool txes as needed
+        for (const auto tx : mempool)
+        {
+          LWSF_VERIFY(tx);
+          std::uint64_t receiving = 0;
+          for (auto receive = tx->receives.begin(); receive != tx->receives.end();) 
+          {
+            if (unique.is_preferred(updated, tx->id, receive->first, receive->second.amount))
+            {
+              receiving += receive->second.amount;
+              ++receive;
+            }
+            else
+              receive = tx->receives.erase(receive);
+          }
+
+          set_amount(*tx, receiving);
         }
 
         self.primary.txes.swap(updated);
@@ -983,27 +1115,47 @@ namespace lwsf { namespace internal { namespace backend
         }
 
         LWSF_VERIFY(lock.owns_lock());
+        detect_duplicate unique{};
         std::unordered_map<crypto::hash, std::shared_ptr<transaction>> updated;
         for (const auto& tx : self.primary.txes)
-          updated.emplace(tx.first, std::make_shared<transaction>(*tx.second));
-
-        auto tx = updated.emplace(msg->hash, nullptr).first;
-        if (!tx->second)
         {
-          tx->second = std::make_shared<transaction>(*msg);
-          merged.new_transactions.push_back(tx->second);
-          if (need_expansion(self.primary, msg->recipient))
-            merged.merge_subaddr(msg->recipient);
-
-          auto receive = tx->second->receives.try_emplace(msg->public_key);
-          if (receive.second)
+          LWSF_VERIFY(tx.second);
+          updated.emplace(tx.first, std::make_shared<transaction>(*tx.second));
+          for (const auto& receive : tx.second->receives)
+            LWSF_VERIFY(unique.onetimes.try_emplace(receive.first, tx.second->id).second);
+          for (const auto& spend : tx.second->spends)
           {
-            tx->second->amount += msg->amount;
-            const auto sub = update_output(receive.first->second, *msg, self.primary.view.sec);
-            if (need_expansion(self.primary, sub))
-              merged.merge_subaddr(sub);
+            if (!tx.second->failed)
+              LWSF_VERIFY(unique.spent.try_emplace(spend.second.output_pub, spend.second.amount).second);
           }
-        } // else we saw it because we spent it
+        }
+
+        const bool preferred =
+          is_spendable(self.primary, *msg) &&
+          unique.is_preferred(updated, msg->hash, msg->public_key, msg->amount);
+        if (preferred)
+        {
+          auto tx = updated.try_emplace(msg->hash, nullptr).first;
+          if (!tx->second)
+          {
+            tx->second = std::make_shared<transaction>(*msg);
+            merged.new_transactions.push_back(tx->second);
+            if (need_expansion(self.primary, msg->recipient))
+              merged.merge_subaddr(msg->recipient);
+          }
+          else
+          {
+            auto receive = tx->second->receives.try_emplace(msg->public_key);
+            if (receive.second)
+            {
+              tx->second->amount += msg->amount;
+              const auto sub = update_output(receive.first->second, *msg, self.primary.view.sec);
+              if (need_expansion(self.primary, sub))
+                merged.merge_subaddr(sub);
+            }
+          }
+        }
+        // else we saw it because we spent it
 
         self.primary.txes.swap(updated);
         return true;
@@ -1023,21 +1175,35 @@ namespace lwsf { namespace internal { namespace backend
 
         LWSF_VERIFY(lock.owns_lock());
         std::unordered_map<crypto::hash, std::shared_ptr<transaction>> updated;
+        std::multimap<std::pair<crypto::key_image, std::uint64_t>, std::shared_ptr<transaction>> images;
         for (const auto& tx : self.primary.txes)
         {
           LWSF_VERIFY(tx.second);
-          const bool by_height =
-            tx.second->height.value_or(std::numeric_limits<std::uint64_t>::max()) <= msg->height;
-          if (by_height || tx.second->has_metadata())
+          const std::uint64_t height =
+            tx.second->height.value_or(std::numeric_limits<std::uint64_t>::max());
+          const bool in_block = (height <= msg->height);
+          auto fresh = updated.try_emplace(tx.first, std::make_shared<transaction>(*tx.second));
+
+          fresh.first->second->failed = false; // see next loop
+          for (const auto& spend : fresh.first->second->spends)
+            images.emplace(std::make_pair(std::cref(spend.first), height), fresh.first->second);
+
+          if (!in_block)
           {
-            auto fresh = updated.emplace(tx.first, std::make_shared<transaction>(*tx.second));
-            if (!by_height)
-            {
-              fresh.first->second->timestamp = boost::none;
-              fresh.first->second->height = boost::none;
-              fresh.first->second->failed = false;
-            }
+            fresh.first->second->timestamp = boost::none;
+            fresh.first->second->height = boost::none;
           }
+        }
+
+        for (auto cur = images.begin(); cur != images.end();)
+        {
+          auto next = cur;
+          for (++next; next != images.end() && next->first.first == cur->first.first; ++next)
+          {
+            if (cur->second->height.has_value())
+              next->second->failed = true;
+          }
+          cur = next;
         }
 
         self.primary.txes.swap(updated);
@@ -1079,13 +1245,14 @@ namespace lwsf { namespace internal { namespace backend
           if (!msg)
             return on_error(self, lock, msg.error());
 
-          const auto split = convert_to_legacy(std::move(*msg));
+          auto split = convert_to_legacy(std::move(*msg));
           if (!split)
             return on_error(self, lock, split.error());
 
           const std::uint64_t orig_height = self.primary.scan_height;
           msg = {error::feed}; // release memory
-          *frame_->merged = merge_response(self, split->first, split->second);
+          *frame_->merged = merge_response(self, split->first, std::move(split->second));
+          split->second = {};
 
           std::function<void(std::error_code)> on_sync;
           on_sync.swap(frame_->on_sync);
@@ -1266,7 +1433,7 @@ namespace lwsf { namespace internal { namespace backend
   }
   void write_bytes(wire::writer& dest, const account& source)
   { map_account(dest, source); }
-
+ 
   std::uint64_t account::needed_subaddresses(boost::container::flat_map<std::uint32_t, rpc::subaddrs> subaddrs) const
   {
     if (this->lookahead.major == 0 || this->lookahead.minor == 0)
@@ -1334,6 +1501,20 @@ namespace lwsf { namespace internal { namespace backend
     return count;
   }
 
+  crypto::secret_key account::get_spend_secret(const boost::optional<rpc::address_meta>& index) const
+  {
+    if (!index || index->is_default())
+      return spend.sec;
+
+    // m = Hs(a || index_major || index_minor)
+    const crypto::secret_key m = get_subaddress_secret_key(view.sec, index->maj_i, index->min_i);
+
+    // D = B + M
+    crypto::secret_key out;
+    sc_add(ec_to_bytes(out), ec_to_bytes(m), ec_to_bytes(spend.sec));
+    return out;
+  }
+
   sub_account::sub_account()
     : detail(), last(0)
   {}
@@ -1394,12 +1575,6 @@ namespace lwsf { namespace internal { namespace backend
       coinbase(src.coinbase),
       failed(false)
   {
-    for (const auto& receive : src.receives)
-    {
-      amount += receive.amount;
-      receives.try_emplace(receive.public_key, receive);
-    }
-
     if (existing)
     {
       transfers = existing->transfers;
@@ -1908,7 +2083,8 @@ namespace lwsf { namespace internal { namespace backend
           }
 
           // Remember that this function provides the strong exception guarantee.
-          frame_->merged = merge_response(self, frame_->txs_response, frame_->outs_response);
+          frame_->merged = merge_response(self, frame_->txs_response, std::move(frame_->outs_response));
+          frame_->outs_response = {};
   txs_merged:
           if (!self.import_error && self.primary.requested_start < self.primary.restore_height)
           {

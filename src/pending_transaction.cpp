@@ -174,7 +174,7 @@ namespace lwsf { namespace internal
 
   bool pending_transaction::commit(const std::string &filename, const bool overwrite)
   {
-    assert(wallet_); // see constructor
+    assert(data_.wallet); // see constructor
     if (!error_.empty())
       return false;
     if (filename.empty())

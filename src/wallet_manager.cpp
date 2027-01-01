@@ -476,7 +476,17 @@ namespace lwsf
 
       std::string resolveOpenAlias(const std::string &address, bool &dnssec_valid) const override
       {
-        std::vector<std::string> addresses = tools::dns_utils::addresses_from_url(address, dnssec_valid);
+#ifdef LWSF_MASTER_ENABLE
+         tools::dns_utils::dnssec_status dnssec{};
+#else
+         bool dnssec = false;
+#endif
+        std::vector<std::string> addresses = tools::dns_utils::addresses_from_url(address, dnssec);
+#ifdef LWSF_MASTER_ENABLE
+        dnssec_valid = (dnssec == tools::dns_utils::dnssec_status::valid);
+#else
+        dnssec_valid = dnssec;
+#endif
         if (addresses.empty())
           return {};
         return {std::move(addresses.front())};

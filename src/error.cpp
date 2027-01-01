@@ -48,6 +48,8 @@ namespace lwsf
       return "Account creation not possible";
     case error::decryption:
       return "Unable to decrypt file (likely bad password)";
+    case error::duplicate_spend:
+      return "Server claimed output was spent twice";
     case error::feed:
       return "Websocket '/feed' had error requiring resync";
     case error::feed_missing_output:

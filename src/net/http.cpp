@@ -290,7 +290,6 @@ namespace lwsf { namespace internal { namespace http
     template<typename F>
     void async_read(F&& callback)
     {
-      assert(sock);
       assert(!outgoing.empty());
       parser.emplace();
       parser->body_limit(config::http_body_limit);

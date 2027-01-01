@@ -292,6 +292,11 @@ namespace internal
      * @return - true if connected
      */
     virtual ConnectionStatus connected() const override;
+
+#ifdef LWSF_MASTER_ENABLE
+    virtual bool daemonNettype(Monero::NetworkType &nettype) const override;
+#endif
+
     virtual void setTrustedDaemon(bool) override {} 
     virtual bool trustedDaemon() const override { return true; }
     virtual bool setProxy(const std::string &address) override;
@@ -455,6 +460,11 @@ namespace internal
      * @return in case of N / N wallets returns empty string since no more key exchanges needed. For N - 1 / N wallets returns base58 encoded extra multisig info
      */
     virtual std::string makeMultisig(const std::vector<std::string>& info, uint32_t threshold) override { /* TODO */ return {}; }
+
+#ifdef LWSF_MASTER_ENABLE
+    virtual std::string makeMultisigNofNFastNoninteractive(const std::vector<std::string>& info) override { return {}; }
+#endif
+
     /**
      * @brief exchange_multisig_keys - provides additional key exchange round for arbitrary multisig schemes (like N-1/N, M/N)
      * @param info - base58 encoded key derivations returned by makeMultisig or exchangeMultisigKeys function call
