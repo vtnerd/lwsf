@@ -1930,6 +1930,7 @@ namespace lwsf { namespace internal { namespace backend
     struct frame
     {
       std::weak_ptr<wallet> self;
+      std::shared_ptr<websocket::stream> ws;
       rpc::login login;
       rpc::get_address_txs txs_response;
       rpc::get_unspent_outs_response outs_response;
@@ -1942,6 +1943,7 @@ namespace lwsf { namespace internal { namespace backend
 
       explicit frame(std::shared_ptr<wallet> in, const bool mandatory)
         : self(std::move(in)),
+          ws(),
           login{},
           txs_response{},
           outs_response{},
@@ -2015,8 +2017,10 @@ namespace lwsf { namespace internal { namespace backend
               {
   ws_connect:
                 BOOST_ASIO_CORO_YIELD self.client.ws_async(
-                  rpc::feed::endpoint(), rpc::feed::protocol(), wrap(self_ptr, store(&self.feed, wrap(self_ptr, *this)))
+                  rpc::feed::endpoint(), rpc::feed::protocol(), wrap(self_ptr, store(&frame_->ws, wrap(self_ptr, *this)))
                 );
+                // store `ws` in strand, and then move while holding lock
+                self.feed = std::move(frame_->ws);
 
                 if (!error && self.feed)
                 {
